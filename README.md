@@ -1,0 +1,147 @@
+# Video Split Encoding Toolkit
+
+## Overview
+This repository contains a proof-of-concept pipeline for splitting a video into
+HTTP Live Streaming (HLS) segments, re-encoding each segment individually, and
+then stitching the results back together without breaking presentation
+timestamps. The accompanying `main.py` script orchestrates a three-stage flow
+that keeps non-video streams intact, handles timestamp offsets automatically,
+and can resume interrupted work.
+
+Why HLS? Earlier experiments with `ffconcat` revealed small but noticeable
+presentation timestamp drift after re-encoding variable frame rate (VFR)
+sources. By relying on HLS playlists (`.m3u8`) instead, each segment retains its
+original absolute timestamps, enabling accurate reconstruction.
+
+## Features
+- **Three-stage workflow** (`prep`, `encode`, `merge`) that can be run
+  individually or via a single `all` command.
+- **Audio/subtitle preservation** by demuxing non-video streams once and copying
+  them back into the final container.
+- **Timestamp correction** using metadata derived from the HLS playlist, so
+  re-encoded segments keep their original positions in the timeline.
+- **Parallel processing** of video segments with per-process `ffmpeg -threads 1`
+  and environment safeguards for thread-limited libraries.
+- **Resume support** that skips already completed steps and makes retries safe.
+- **Automatic container selection** with fallbacks from MP4 to MKV when the
+  stream combination requires it.
+
+## Requirements
+- Python 3.8+
+- `ffmpeg` and `ffprobe` available on the `PATH`
+- Python packages: [`tqdm`](https://github.com/tqdm/tqdm)
+
+Optional tools:
+- `qrcode` and `Pillow` if you want to generate the synthetic QR-code test video
+  described in `SPEC.md`
+- A font file plus `ffmpeg`'s `testsrc` filter for the `generator.sh` sample
+  script
+
+## Quick start
+1. Install dependencies (example for Python packages):
+   ```bash
+   pip install tqdm
+   ```
+2. Run the full pipeline:
+   ```bash
+   python main.py all \
+     --input original.mp4 \
+     --output encoded.mkv \
+     --workdir work \
+     --num-segments 120 \
+     --vcodec h264_nvenc \
+     --vopts "-preset p4 -cq 18"
+   ```
+   The command performs preparation, encoding, and merging in sequence. Adjust
+   the codec and options to match your encoder.
+
+## Workflow details
+### 1. Preparation (`prep`)
+- Demuxes every non-video stream (audio, subtitles, etc.) into
+  `work/demux/audio/` and `work/demux/subs/` using `-c copy`.
+- Splits the input video into approximately *N* HLS segments (default `N=100`).
+  You can specify `--segment-time` instead of `--num-segments` to control the
+  segment length directly.
+- Records segment offsets, stream metadata, and tool paths in `work/meta.json`.
+
+Example:
+```bash
+python main.py prep \
+  --input original.mp4 \
+  --workdir work \
+  --num-segments 80
+```
+
+### 2. Encoding (`encode`)
+- Re-encodes each `.ts` segment under `work/original_hls/` into
+  `work/encoded_tmp/` using your chosen codec and options (`--vcodec`,
+  `--vopts`).
+- Applies `-copyts`/`-output_ts_offset` to preserve absolute timestamps and
+  writes finished segments to `work/encoded_hls/`.
+- Runs multiple segments in parallel (`--parallel`, default ~half the CPU core
+  count) while forcing single-threaded `ffmpeg` processes to avoid
+  oversubscription.
+
+Example:
+```bash
+python main.py encode \
+  --workdir work \
+  --parallel 4 \
+  --vcodec libx264 \
+  --vopts "-crf 20 -preset slow"
+```
+
+### 3. Merging (`merge`)
+- Reads `work/encoded_hls/index.m3u8` and remuxes the video with the demuxed
+  audio/subtitle tracks.
+- Applies stored time offsets so everything lines up on the original timeline.
+- Emits `.part` files during processing and atomically renames them once
+  successful to protect against partial outputs.
+- Chooses the container automatically unless overridden with `--container`. If
+  MP4 cannot host a track (e.g., certain subtitle codecs), the command switches
+  to MKV and updates the file extension for you.
+
+Example:
+```bash
+python main.py merge \
+  --workdir work \
+  --output encoded.mkv
+```
+
+## Resuming and re-running work
+- Most commands enable resume mode by default (`--resume`/`--no-resume`).
+- `prep` reuses existing demuxed tracks and HLS segments unless you pass
+  `--no-resume` or `--resegment`.
+- `encode` skips segments that already have finished outputs and reuses
+  temporary files unless `--no-resume` is supplied.
+- `merge` can refuse to run if some segments are missing; override the safety
+  check with `--merge-incomplete` if you deliberately want to proceed.
+
+## Directory layout
+Running `prep` creates a workspace resembling:
+```
+work/
+├── demux/
+│   ├── audio/
+│   └── subs/
+├── encoded_hls/
+│   └── index.m3u8
+├── encoded_tmp/
+├── meta.json
+└── original_hls/
+    └── index.m3u8
+```
+Subsequent stages populate `encoded_tmp/` and `encoded_hls/` with `.ts` segment
+files.
+
+## Tips
+- Use `--segment-time` together with forced keyframes when necessary to guarantee
+  independent segments, especially if you start from a highly compressed source.
+- When targeting MP4, AAC audio stored in MPEG-TS/ADTS form triggers automatic
+  `aac_adtstoasc` bitstream filtering.
+- Consider GPU codecs (e.g., `h264_nvenc`) for faster encoding; the script leaves
+  `--vcodec`/`--vopts` fully customizable.
+
+## License
+This repository does not currently declare a license. Check with the author
+before distributing derivatives.
