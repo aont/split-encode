@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=67", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "split-encode"
+version = "0.1.0"
+description = "Pipeline for split encoding video segments with ffmpeg."
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{ name = "aont" }]
+dependencies = [
+    "tqdm>=4.0",
+]
+keywords = ["ffmpeg", "video", "hls", "encoding"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "License :: Other/Proprietary License",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://github.com/aont/split-encode"
+Source = "https://github.com/aont/split-encode"
+
+[project.scripts]
+"split-encode" = "split_encode.cli:main"
+"split-encode-generator" = "split_encode.generator:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

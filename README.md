@@ -37,14 +37,21 @@ Optional tools:
 - A font file plus `ffmpeg`'s `testsrc` filter for the `generator.py` sample
   script
 
+## Installation
+
+Install the toolkit directly from the Git repository:
+
+```bash
+pip install git+https://github.com/aont/split-encode.git
+```
+
+This installs the `split-encode` command along with the optional
+`split-encode-generator` helper used in the examples below.
+
 ## Quick start
-1. Install dependencies (example for Python packages):
+1. Run the full pipeline:
    ```bash
-   pip install tqdm
-   ```
-2. Run the full pipeline:
-   ```bash
-   python main.py all \
+   split-encode all \
      --input original.mp4 \
      --output encoded.mkv \
      --workdir work \
@@ -66,7 +73,7 @@ Optional tools:
 
 Example:
 ```bash
-python main.py prep \
+split-encode prep \
   --input original.mp4 \
   --workdir work \
   --num-segments 80
@@ -89,7 +96,7 @@ python main.py prep \
 
 Example:
 ```bash
-python main.py encode \
+split-encode encode \
   --workdir work \
   --parallel 4 \
   --vcodec libx264 \
@@ -108,7 +115,7 @@ python main.py encode \
 
 Example:
 ```bash
-python main.py merge \
+split-encode merge \
   --workdir work \
   --output encoded.mkv
 ```
