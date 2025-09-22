@@ -99,6 +99,12 @@ if ret!=0: raise Exception(f"{ret=}")
 ! ffmpeg -hide_banner -loglevel warning -i original.mp4 -f hls -c:v copy -hls_time 2 -hls_list_size 0 -hls_segment_filename original_hls/%05d.ts original_hls/index.m3u8
 ```
 
+Note: `-hls_flags independent_segments` can tag each segment boundary as a keyframe, but
+when `-c copy` is used the actual frame placement still depends on the source file. If you
+need every segment to be strictly decodable on its own, re-encode the source in advance and
+force keyframes at the desired interval, for example with
+`-force_key_frames "expr:gte(t,n_forced*SEG)"`.
+
 * Compute each segment's original timestamp
 
 ```python

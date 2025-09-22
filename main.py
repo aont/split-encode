@@ -7,6 +7,11 @@
 ステップ1: prep
   - 音声/字幕など非映像ストリームを demux（分割なし・-c copy）
   - 映像のみ HLS で「約 N 個」に分割（-c copy）
+    - `-hls_flags independent_segments` で各セグメント先頭にキーフレームタグを付与
+      - ただし `-c copy` のままではソース側のキーフレーム位置に依存するため、タグが付いても
+        実体が伴わない場合がある点に注意
+      - セグ単体再生の完全な独立性が必要なら、分割前に `-force_key_frames "expr:gte(t,n_forced*SEG)"`
+        などでキーフレームを強制して再エンコードする
   - m3u8(#EXTINF) から各セグメントの絶対開始時刻を算出
   - メタ情報を workdir/meta.json に保存
 
@@ -258,6 +263,9 @@ async def hls_segment_video_only(ffmpeg: str, input_path: Path, hls_dir: Path,
         "-map", "0:v:0",
         "-an", "-sn",
         "-c", "copy",
+        # NOTE: `-hls_flags independent_segments` はセグ先頭にキーフレームタグを付けるが
+        #       `-c copy` のままではソースのキーフレーム配置に依存する。完全な独立性が必要なら
+        #       事前に `-force_key_frames` 等で再エンコードしてキーフレームを揃える。
         "-f", "hls",
         "-hls_time", f"{target_seg_time:.6f}",
         "-hls_list_size", "0",
