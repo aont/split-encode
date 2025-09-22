@@ -43,6 +43,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from shlex import quote as shlex_quote
 from shlex import split as shlex_split
 
 def make_ffmpeg_log_sink(write_fn, print_every_n: Optional[int] = None):
@@ -89,6 +90,37 @@ def limit_thread_env():
     for k in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS","VECLIB_MAXIMUM_THREADS"):
         env[k] = "1"
     return env
+
+def build_command_from_template(template: str, context: dict) -> List[str]:
+    """Expand a template string into argv for a custom encoder command.
+
+    Each context entry with key ``foo`` becomes both ``{foo}`` (raw string)
+    and ``{foo_quoted}`` (shell-escaped) so users can choose whichever suits
+    their command line syntax.
+    """
+    if not template:
+        raise ValueError("encoder command template is empty")
+
+    fmt_values = {}
+    for key, value in context.items():
+        if value is None:
+            value_str = ""
+        else:
+            value_str = str(value)
+        fmt_values[key] = value_str
+        if not key.endswith("_quoted"):
+            fmt_values[f"{key}_quoted"] = shlex_quote(value_str)
+
+    try:
+        filled = template.format_map(fmt_values)
+    except KeyError as exc:
+        missing = exc.args[0]
+        raise KeyError(f"encoder command placeholder '{missing}' is not available") from exc
+
+    if not filled.strip():
+        raise ValueError("encoder command template expanded to an empty string")
+
+    return shlex_split(filled)
 
 def load_meta(workdir: Path) -> dict:
     meta_file = workdir / "meta.json"
@@ -472,6 +504,9 @@ async def encode_segment_resumable_async(
     vcodec: str, vopts: str,
     keep_tmp_final: bool, resume: bool,
     log_write=None,   # ← 追加: tqdm.write を渡す
+    *,
+    encoder_cmd: Optional[str] = None,
+    segment_index: Optional[int] = None,
 ):
     env = limit_thread_env()
     out_part = out_ts.with_suffix(out_ts.suffix + ".part")
@@ -500,39 +535,87 @@ async def encode_segment_resumable_async(
         if tmp_part.exists():
             try: tmp_part.unlink()
             except: pass
-        vopts_args = shlex_split(vopts) if vopts else []
-        if (vcodec or "").lower() == "libx264":
+        if encoder_cmd:
+            seg_name = in_ts.name
+            seg_stem = Path(seg_name).stem
+            workdir_path = tmp_ts.parents[1] if len(tmp_ts.parents) > 1 else tmp_ts.parent
+            context = {
+                "input": in_ts,
+                "input_name": seg_name,
+                "input_dir": in_ts.parent,
+                "input_stem": seg_stem,
+                "output": tmp_part,
+                "output_name": tmp_part.name,
+                "output_dir": tmp_part.parent,
+                "output_final": tmp_ts,
+                "tmp": tmp_ts,
+                "tmp_name": tmp_ts.name,
+                "tmp_dir": tmp_ts.parent,
+                "encoded": out_ts,
+                "encoded_name": out_ts.name,
+                "encoded_dir": out_ts.parent,
+                "workdir": workdir_path,
+                "offset": f"{offset_sec:.6f}",
+                "offset_seconds": f"{offset_sec:.6f}",
+                "offset_ms": f"{offset_sec * 1000.0:.3f}",
+                "segment_offset": f"{offset_sec:.6f}",
+                "segment_offset_seconds": f"{offset_sec:.6f}",
+                "segment_offset_ms": f"{offset_sec * 1000.0:.3f}",
+                "segment": seg_name,
+                "segment_name": seg_name,
+                "segment_stem": seg_stem,
+                "segment_index": segment_index if segment_index is not None else "",
+                "segment_index1": (segment_index + 1) if segment_index is not None else "",
+                "index": segment_index if segment_index is not None else "",
+                "index1": (segment_index + 1) if segment_index is not None else "",
+                "vcodec": vcodec,
+                "vopts": vopts,
+                "ffmpeg": ffmpeg,
+                "ffprobe": ffprobe,
+            }
             try:
-                x264_idx = next(i for i, opt in enumerate(vopts_args) if opt == "-x264-params")
-            except StopIteration:
-                vopts_args += ["-x264-params", "threads=1"]
-            else:
-                val_idx = x264_idx + 1
-                if val_idx >= len(vopts_args):
-                    vopts_args.append("threads=1")
+                cmd1 = build_command_from_template(encoder_cmd, context)
+            except Exception as exc:
+                raise RuntimeError(f"カスタムエンコーダーコマンドの構築に失敗しました: {exc}") from exc
+            await run_proc_stream(cmd1, env=env, on_stderr_line=log_write, on_stdout_line=log_write)
+        else:
+            vopts_args = shlex_split(vopts) if vopts else []
+            if (vcodec or "").lower() == "libx264":
+                try:
+                    x264_idx = next(i for i, opt in enumerate(vopts_args) if opt == "-x264-params")
+                except StopIteration:
+                    vopts_args += ["-x264-params", "threads=1"]
                 else:
-                    params_val = vopts_args[val_idx] or ""
-                    params = [p for p in params_val.split(":") if p]
-                    replaced = False
-                    for j, item in enumerate(params):
-                        if item.startswith("threads="):
-                            params[j] = "threads=1"
-                            replaced = True
-                            break
-                    if not replaced:
-                        params.append("threads=1")
-                    vopts_args[val_idx] = ":".join(params)
-        cmd1 = [
-            ffmpeg, "-y", "-threads", "1",
-            "-i", str(in_ts),
-            "-map", "0:v:0",
-            "-an", "-sn",
-            "-c:v", vcodec, *vopts_args,
-            "-f", "mpegts", str(tmp_part)
-        ]
-        # ffmpegのwarningのみをpipeで受けてtqdmへ
-        await run_proc_stream(cmd1, env=env, on_stderr_line=log_write)
-        os.replace(tmp_part, tmp_ts)
+                    val_idx = x264_idx + 1
+                    if val_idx >= len(vopts_args):
+                        vopts_args.append("threads=1")
+                    else:
+                        params_val = vopts_args[val_idx] or ""
+                        params = [p for p in params_val.split(":") if p]
+                        replaced = False
+                        for j, item in enumerate(params):
+                            if item.startswith("threads="):
+                                params[j] = "threads=1"
+                                replaced = True
+                                break
+                        if not replaced:
+                            params.append("threads=1")
+                        vopts_args[val_idx] = ":".join(params)
+            cmd1 = [
+                ffmpeg, "-y", "-threads", "1",
+                "-i", str(in_ts),
+                "-map", "0:v:0",
+                "-an", "-sn",
+                "-c:v", vcodec, *vopts_args,
+                "-f", "mpegts", str(tmp_part)
+            ]
+            # ffmpegのwarningのみをpipeで受けてtqdmへ
+            await run_proc_stream(cmd1, env=env, on_stderr_line=log_write)
+
+        if tmp_part.exists():
+            os.replace(tmp_part, tmp_ts)
+        elif not is_nonempty(tmp_ts):
+            raise FileNotFoundError(f"カスタムエンコーダーが出力を生成しませんでした: {tmp_ts}")
         # _log(f"[enc ] {tmp_ts.name}")
 
     # (2) PTS 補正（copy）
@@ -559,6 +642,7 @@ async def encode_segment_resumable_async(
 async def stage2_encode(args):
     workdir = Path(args.workdir).resolve()
     meta = load_meta(workdir)
+    encoder_cmd = getattr(args, "encoder_cmd", None)
 
     ffmpeg  = which_or_die(meta.get("ffmpeg")  or args.ffmpeg)
     ffprobe = which_or_die(meta.get("ffprobe") or args.ffprobe)
@@ -574,14 +658,24 @@ async def stage2_encode(args):
         raise FileNotFoundError(f"HLS 分割が見つかりません: {m3u8}\n先に `prep` を実行してください。")
     segs = parse_m3u8_for_offsets(m3u8, ffprobe=ffprobe)
 
+    encoder_meta = meta.setdefault("encoder", {})
+    encoder_meta["vcodec"] = args.vcodec
+    encoder_meta["vopts"] = args.vopts
+    if encoder_cmd:
+        encoder_meta["command"] = encoder_cmd
+    else:
+        encoder_meta.pop("command", None)
+    save_meta(workdir, meta)
+
     # encoded 側 index m3u8 を用意
     if not (enc_dir / "index.m3u8").exists():
         shutil.copy2(m3u8, enc_dir / "index.m3u8")
 
     # 既にできているセグメント数（resume をバーに反映）
-    total = len(segs)
-    already = sum(1 for fn, _ in segs if is_nonempty(enc_dir / fn))
-    todo = [(fn, pos) for fn, pos in segs if not is_nonempty(enc_dir / fn)]
+    indexed_segs = list(enumerate(segs))
+    total = len(indexed_segs)
+    already = sum(1 for _, (fn, _) in indexed_segs if is_nonempty(enc_dir / fn))
+    todo = [(idx, fn, pos) for idx, (fn, pos) in indexed_segs if not is_nonempty(enc_dir / fn)]
 
     # SIGINT/SIGTERM: 新規投入停止
     stop_event = asyncio.Event()
@@ -597,10 +691,12 @@ async def stage2_encode(args):
     # 進捗バー
     pbar = tqdm(total=total, initial=already, unit="seg", desc="Encoding segments", dynamic_ncols=True)
     pbar.write(f"== [encode] 映像を並列エンコード開始 (P={args.parallel}) ...")
+    if encoder_cmd:
+        pbar.write("   カスタムエンコーダーコマンドを使用します。")
 
     fflog_sink = make_ffmpeg_log_sink(pbar.write)  # 1回だけ表示
 
-    async def worker(segfn: str, pos: float):
+    async def worker(seg_index: int, segfn: str, pos: float):
         in_ts  = hls_dir / segfn
         out_ts = enc_dir / segfn
         tmp_ts = tmp_dir / (Path(segfn).stem + ".tmp.ts")
@@ -614,6 +710,8 @@ async def stage2_encode(args):
                 vcodec=args.vcodec, vopts=args.vopts,
                 keep_tmp_final=args.keep_temp, resume=args.resume,
                 log_write=fflog_sink,  # ← ここ
+                encoder_cmd=encoder_cmd,
+                segment_index=seg_index,
             )
             if status == "done":
                 pbar.update(1)
@@ -623,8 +721,8 @@ async def stage2_encode(args):
     it = iter(todo)
     try:
         while len(pending) < args.parallel:
-            fn, pos = next(it)
-            pending.add(asyncio.create_task(worker(fn, pos)))
+            idx, fn, pos = next(it)
+            pending.add(asyncio.create_task(worker(idx, fn, pos)))
     except StopIteration:
         pass
 
@@ -635,8 +733,8 @@ async def stage2_encode(args):
             continue
         try:
             while len(pending) < args.parallel:
-                fn, pos = next(it)
-                pending.add(asyncio.create_task(worker(fn, pos)))
+                idx, fn, pos = next(it)
+                pending.add(asyncio.create_task(worker(idx, fn, pos)))
         except StopIteration:
             pass
 
@@ -768,7 +866,7 @@ async def stage_all(args):
     enc_args = argparse.Namespace(
         workdir=args.workdir, parallel=args.parallel, vcodec=args.vcodec,
         vopts=args.vopts, keep_temp=args.keep_temp, resume=args.resume,
-        ffmpeg=args.ffmpeg, ffprobe=args.ffprobe
+        ffmpeg=args.ffmpeg, ffprobe=args.ffprobe, encoder_cmd=args.encoder_cmd
     )
     await stage2_encode(enc_args)
 
@@ -808,6 +906,11 @@ def build_parser():
     se.add_argument("-p","--parallel", type=int, default=max(1, (os.cpu_count() or 4)//2), help="同時実行プロセス数 P")
     se.add_argument("--vcodec", default="libx264", help="映像コーデック（libx264, h264_nvenc など）")
     se.add_argument("--vopts",  default="-crf 23 -preset medium", help='映像オプション（例: "-crf 20 -preset slow"）')
+    se.add_argument(
+        "--encoder-cmd",
+        default=None,
+        help="カスタムエンコーダーコマンド（{input}/{output} 等のプレースホルダー利用可。{input_quoted} なども利用可能）",
+    )
     se.add_argument("--keep-temp", action="store_true", help="encoded_tmp/*.tmp.ts を残す")
     se.add_argument("--resume", action="store_true", default=True, help=argparse.SUPPRESS)
     se.add_argument("--no-resume", dest="resume", action="store_false", help="既存成果物を無視して再エンコード")
@@ -831,6 +934,11 @@ def build_parser():
     sa.add_argument("--segment-time", type=float, default=None)
     sa.add_argument("--vcodec", default="libx264")
     sa.add_argument("--vopts",  default="-crf 23 -preset medium")
+    sa.add_argument(
+        "--encoder-cmd",
+        default=None,
+        help="カスタムエンコーダーコマンド（{input}/{output} 等のプレースホルダー利用可。{input_quoted} なども利用可能）",
+    )
     sa.add_argument("--container", choices=["mp4","mkv","ts"], default=None)
     sa.add_argument("--keep-temp", action="store_true")
     sa.add_argument("--merge-incomplete", action="store_true")

@@ -76,6 +76,11 @@ python main.py prep \
 - Re-encodes each `.ts` segment under `work/original_hls/` into
   `work/encoded_tmp/` using your chosen codec and options (`--vcodec`,
   `--vopts`).
+- If you prefer an external encoder such as [QSVEnc](https://github.com/rigaya/QSVEnc),
+  supply `--encoder-cmd` with a template command. Placeholders like `{input}` /
+  `{output}` (and their shell-escaped variants `{input_quoted}` etc.) expand to
+  the current segment paths. The command must write an MPEG-TS file to the
+  provided output path so that timestamp correction can run afterwards.
 - Applies `-copyts`/`-output_ts_offset` to preserve absolute timestamps and
   writes finished segments to `work/encoded_hls/`.
 - Runs multiple segments in parallel (`--parallel`, default ~half the CPU core
