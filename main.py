@@ -501,6 +501,27 @@ async def encode_segment_resumable_async(
             try: tmp_part.unlink()
             except: pass
         vopts_args = shlex_split(vopts) if vopts else []
+        if (vcodec or "").lower() == "libx264":
+            try:
+                x264_idx = next(i for i, opt in enumerate(vopts_args) if opt == "-x264-params")
+            except StopIteration:
+                vopts_args += ["-x264-params", "threads=1"]
+            else:
+                val_idx = x264_idx + 1
+                if val_idx >= len(vopts_args):
+                    vopts_args.append("threads=1")
+                else:
+                    params_val = vopts_args[val_idx] or ""
+                    params = [p for p in params_val.split(":") if p]
+                    replaced = False
+                    for j, item in enumerate(params):
+                        if item.startswith("threads="):
+                            params[j] = "threads=1"
+                            replaced = True
+                            break
+                    if not replaced:
+                        params.append("threads=1")
+                    vopts_args[val_idx] = ":".join(params)
         cmd1 = [
             ffmpeg, "-y", "-threads", "1",
             "-i", str(in_ts),
