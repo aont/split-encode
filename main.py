@@ -195,7 +195,7 @@ async def run_proc_stream(
 
 async def probe_duration(ffprobe: str, input_path: Path) -> float:
     out = await run_proc([
-        ffprobe, "-v", "error", "-select_streams", "v:0",
+        ffprobe, "-v", "error",
         "-show_entries", "format=duration", "-of", "json", str(input_path)
     ], capture_stdout=True)
     data = json.loads(out or "{}")
