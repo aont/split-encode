@@ -26,6 +26,7 @@
 import re
 from collections import defaultdict
 from collections import deque  # 追加
+from typing import Optional
 from tqdm import tqdm          # 追加
 import argparse
 import asyncio
@@ -38,7 +39,7 @@ import sys
 from pathlib import Path
 from shlex import split as shlex_split
 
-def make_ffmpeg_log_sink(write_fn, print_every_n: int | None = None):
+def make_ffmpeg_log_sink(write_fn, print_every_n: Optional[int] = None):
     """
     同一行は1回だけ表示。print_every_n を指定すると n 回ごとに再掲。
     """
@@ -142,19 +143,16 @@ async def run_proc_stream(
     else:
         argv = shlex_split(args)
 
-    binname = Path(argv[0]).stem.lower()  # ← .stem
+    binname = Path(argv[0]).stem.lower()
     if binname in ("ffmpeg", "ffprobe"):
         if binname == "ffmpeg":
-            argv = [argv[0], "-hide_banner", *(["-nostats"] if nostats else []), "-loglevel", ffmpeg_level, *argv[1:]]
-        else:
-            argv = [argv[0], "-hide_banner", "-loglevel", ffprobe_level, *argv[1:]]
-
-    binname = Path(argv[0]).stem.lower()  # ← .name → .stem に
-    if binname in ("ffmpeg", "ffprobe"):
-        if binname == "ffmpeg":
-            argv = [argv[0], "-hide_banner", "-nostats", "-loglevel", "error", *argv[1:]]
+            pre = ["-hide_banner"]
+            if nostats:
+                pre += ["-nostats"]
+            pre += ["-loglevel", ffmpeg_level]
         else:  # ffprobe
-            argv = [argv[0], "-hide_banner", "-loglevel", "error", *argv[1:]]
+            pre = ["-hide_banner", "-loglevel", ffprobe_level]
+        argv = [argv[0], *pre, *argv[1:]]
 
     proc = await asyncio.create_subprocess_exec(
         *argv,
@@ -618,8 +616,12 @@ async def stage3_merge(args):
 
     cmd += ["-c", "copy"]
     if container == "mp4":
+        def _needs_adtstoasc(track: dict) -> bool:
+            suffix = Path(str(track.get("file", ""))).suffix.lower()
+            return suffix in {".ts", ".aac", ".adts"}
+
         for i, a in enumerate(audios):
-            if (a.get("codec_name","") or "").lower() == "aac":
+            if (a.get("codec_name","") or "").lower() == "aac" and _needs_adtstoasc(a):
                 cmd += ["-bsf:a:"+str(i), "aac_adtstoasc"]
         cmd += ["-movflags", "+faststart"]
 

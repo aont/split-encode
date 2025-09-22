@@ -7,6 +7,12 @@ I investigated how to perform split encoding of a video. The methods described o
 
 After trial and error, I found that using HLS instead of `ffconcat` allows proper timestamps to be preserved. Each segment needs to retain the absolute timestamp within the entire video, so I compute that information from the `m3u8` and correct the timestamps accordingly.
 
+## Requirements
+
+* Python 3.8 or later
+* ffmpeg / ffprobe
+* Python packages: [`tqdm`](https://github.com/tqdm/tqdm) for progress display
+
 ## Preparation
 
 ### Install required packages
