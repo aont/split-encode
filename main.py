@@ -654,6 +654,14 @@ async def stage3_merge(args):
 
     out_path = Path(args.output).resolve()
     container = (args.container or out_path.suffix.lstrip(".") or "mkv").lower()
+    muxer_aliases = {
+        # Windows builds (notably gyan.dev) do not accept "-f mkv" and expect
+        # the canonical muxer name instead.
+        "mkv": "matroska",
+        "mka": "matroska",
+        "mk3d": "matroska",
+        "mks": "matroska",
+    }
     if container == "mp4" and not mp4_compatible(meta.get("audios", []), meta.get("subs", [])):
         print("info: MP4 非対応ストリームを検出したため MKV に切替えます。", file=sys.stderr)
         container = "mkv"
@@ -708,9 +716,10 @@ async def stage3_merge(args):
         try: out_part.unlink()
         except: pass
 
-    # フォーマットを明示
-    if container:
-        cmd += ["-f", container]
+    # フォーマットを明示（ffmpeg の muxer 名に正規化）
+    muxer_name = muxer_aliases.get(container, container) if container else ""
+    if muxer_name:
+        cmd += ["-f", muxer_name]
     cmd += [str(out_part)]
 
     from tqdm import tqdm

@@ -25,7 +25,7 @@ def test_generator_and_split_encode(tmp_path):
         "OUTPUT": str(source),
     })
 
-    run(["bash", str(PROJECT_ROOT / "generator.sh")], env=env)
+    run([sys.executable, str(PROJECT_ROOT / "generator.py")], env=env)
     assert source.exists() and source.stat().st_size > 0
 
     workdir = tmp_path / "work"

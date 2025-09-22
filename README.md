@@ -34,7 +34,7 @@ original absolute timestamps, enabling accurate reconstruction.
 Optional tools:
 - `qrcode` and `Pillow` if you want to generate the synthetic QR-code test video
   described in `SPEC.md`
-- A font file plus `ffmpeg`'s `testsrc` filter for the `generator.sh` sample
+- A font file plus `ffmpeg`'s `testsrc` filter for the `generator.py` sample
   script
 
 ## Quick start
