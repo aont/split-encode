@@ -26,7 +26,7 @@
 import re
 from collections import defaultdict
 from collections import deque  # 追加
-from typing import Optional
+from typing import List, Optional, Tuple
 from tqdm import tqdm          # 追加
 import argparse
 import asyncio
@@ -35,6 +35,7 @@ import math
 import os
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from shlex import split as shlex_split
@@ -265,24 +266,91 @@ async def hls_segment_video_only(ffmpeg: str, input_path: Path, hls_dir: Path,
         m3u8
     ], on_stderr_line=log_write)
 
-def parse_m3u8_for_offsets(m3u8_path: Path):
-    segs = []
-    pos = 0.0
-    cur_dur = None
+def parse_m3u8_for_offsets(m3u8_path: Path, *, ffprobe: Optional[str] = None):
+    entries = []
+    cur_dur: Optional[float] = None
+
     with open(m3u8_path, "rt", encoding="utf-8") as fp:
-        for line in fp:
-            line = line.strip()
-            if not line: continue
+        for raw_line in fp:
+            line = raw_line.strip()
+            if not line:
+                continue
             if line.startswith("#EXTINF:"):
                 val = line.split(":", 1)[1]
-                if val.endswith(","): val = val[:-1]
+                if val.endswith(","):
+                    val = val[:-1]
                 cur_dur = float(val)
             elif not line.startswith("#"):
                 if cur_dur is None:
                     raise RuntimeError("m3u8 に #EXTINF が見当たりません。")
-                segs.append((line, pos))
-                pos += cur_dur
-    return segs
+                entries.append((line, cur_dur))
+                cur_dur = None
+
+    def _from_extinf() -> List[Tuple[str, float]]:
+        segs = []
+        pos = 0.0
+        for uri, dur in entries:
+            segs.append((uri, pos))
+            pos += float(dur or 0.0)
+        return segs
+
+    if not entries:
+        return []
+
+    if ffprobe:
+        try:
+            seg_dir = m3u8_path.parent
+
+            def _probe_first_pts(seg_uri: str) -> float:
+                if "://" in seg_uri:
+                    raise RuntimeError("非ローカルパスはサポートされていません")
+                uri_path = Path(seg_uri)
+                seg_path = uri_path if uri_path.is_absolute() else (seg_dir / uri_path)
+                if not seg_path.exists():
+                    raise FileNotFoundError(f"セグメントが見つかりません: {seg_path}")
+                cmd = [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                    str(seg_path),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for ln in proc.stdout.splitlines():
+                    s = ln.strip()
+                    if not s or s == "N/A":
+                        continue
+                    return float(s)
+                raise RuntimeError("PTS を取得できませんでした")
+
+            pts_entries = [(uri, _probe_first_pts(uri)) for uri, _ in entries]
+            if pts_entries:
+                base = pts_entries[0][1]
+                segs = []
+                for uri, pts in pts_entries:
+                    offset = pts - base
+                    if offset < 0 and abs(offset) < 1e-6:
+                        offset = 0.0
+                    segs.append((uri, offset))
+                return segs
+        except Exception:
+            pass
+
+    return _from_extinf()
 
 # ---------------- ステップ1: 非ビデオ demux + ビデオ分割 ----------------
 
@@ -369,7 +437,7 @@ async def stage1_prep(args):
         split_bar.update(1)
     split_bar.close()
 
-    segs = parse_m3u8_for_offsets(m3u8)
+    segs = parse_m3u8_for_offsets(m3u8, ffprobe=ffprobe)
 
     if not (enc_dir / "index.m3u8").exists():
         shutil.copy2(m3u8, enc_dir / "index.m3u8")
@@ -475,7 +543,7 @@ async def stage2_encode(args):
     m3u8 = hls_dir / "index.m3u8"
     if not m3u8.exists():
         raise FileNotFoundError(f"HLS 分割が見つかりません: {m3u8}\n先に `prep` を実行してください。")
-    segs = parse_m3u8_for_offsets(m3u8)
+    segs = parse_m3u8_for_offsets(m3u8, ffprobe=ffprobe)
 
     # encoded 側 index m3u8 を用意
     if not (enc_dir / "index.m3u8").exists():
@@ -560,7 +628,8 @@ async def stage3_merge(args):
     workdir = Path(args.workdir).resolve()
     meta = load_meta(workdir)
 
-    ffmpeg = which_or_die(meta.get("ffmpeg") or args.ffmpeg)
+    ffmpeg  = which_or_die(meta.get("ffmpeg")  or args.ffmpeg)
+    ffprobe = which_or_die(meta.get("ffprobe") or args.ffprobe)
 
     enc_dir = workdir / "encoded_hls"
     m3u8 = enc_dir / "index.m3u8"
@@ -569,7 +638,7 @@ async def stage3_merge(args):
 
     segs = meta.get("segments") or []
     if not segs:
-        segs = parse_m3u8_for_offsets(workdir / "original_hls" / "index.m3u8")
+        segs = parse_m3u8_for_offsets(workdir / "original_hls" / "index.m3u8", ffprobe=ffprobe)
     need = len(segs)
     have = sum(1 for fn,_ in segs if is_nonempty(enc_dir / fn))
     if have < need and not args.merge_incomplete:
