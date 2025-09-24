@@ -5,7 +5,7 @@ I investigated how to perform split encoding of a video. The methods described o
 * [osx - Is there a way to pause and resume FFmpeg encoding? - Video Production Stack Exchange](https://video.stackexchange.com/questions/17061/is-there-a-way-to-pause-and-resume-ffmpeg-encoding)
 * [エンコーダーを支えるffmpeg活用 - DMM inside](https://inside.dmm.com/entry/2020/03/24/evolving_content_delivery_platform_08)
 
-After trial and error, I found that using HLS instead of `ffconcat` allows proper timestamps to be preserved. Each segment needs to retain the absolute timestamp within the entire video, so I compute that information from the `m3u8` and correct the timestamps accordingly.
+After trial and error, I found that generating `ffconcat` playlists keeps timestamps aligned without a separate correction pass. Each segment retains its duration inside the playlist, so concatenation reproduces the original timing automatically.
 
 ## Requirements
 
@@ -91,37 +91,49 @@ if ret!=0: raise Exception(f"{ret=}")
 
 ## Split encoding
 
-* Split into HLS segments
+* Split into ffconcat segments
 
 ```python
-! rm -rf original_hls
-! mkdir original_hls
-! ffmpeg -hide_banner -loglevel warning -i original.mp4 -f hls -c:v copy -hls_time 2 -hls_list_size 0 -hls_segment_filename original_hls/%05d.ts original_hls/index.m3u8
+! rm -rf original_concat
+! mkdir original_concat
+! ffmpeg -hide_banner -loglevel warning -i original.mp4 -f segment -c:v copy -segment_time 2 -segment_list_type ffconcat -segment_list original_concat/index.ffconcat -segment_format mpegts -reset_timestamps 1 original_concat/%05d.ts
 ```
 
-Note: `-hls_flags independent_segments` can tag each segment boundary as a keyframe, but
-when `-c copy` is used the actual frame placement still depends on the source file. If you
-need every segment to be strictly decodable on its own, re-encode the source in advance and
-force keyframes at the desired interval, for example with
-`-force_key_frames "expr:gte(t,n_forced*SEG)"`.
+Note: Forcing keyframes before segmenting may still be necessary if the source does not
+provide suitable cut points. You can re-encode in advance with something like
+`-force_key_frames "expr:gte(t,n_forced*SEG)"` to align keyframes with the chosen segment
+length.
 
 * Compute each segment's original timestamp
 
 ```python
-extinf = "#EXTINF:"
-seglist = []
+import shlex
 
-with open("original_hls/index.m3u8", "rt") as fp_m3u8:    
-    pos = 0
-    while True:
-        line = fp_m3u8.readline()
-        if not line: break
-        if not line.startswith("#"):
-            fn = line.rstrip()
-            seglist.append((fn, pos))
-            pos += dur
-        if line.startswith(extinf):
-            dur = float(line.rstrip()[len(extinf):-1])
+seglist = []
+pos = 0.0
+
+with open("original_concat/index.ffconcat", "rt", encoding="utf-8") as fp_concat:
+    current = None
+    for raw_line in fp_concat:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        key, _, value = line.partition(" ")
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "ffconcat":
+            continue
+        if key == "file":
+            tokens = shlex.split(value)
+            if not tokens:
+                continue
+            current = tokens[0]
+            seglist.append((current, pos))
+        elif key == "duration" and current is not None:
+            try:
+                pos += float(value)
+            except ValueError:
+                pass
 
 print(seglist)
 ```
@@ -131,11 +143,10 @@ print(seglist)
 ```
 
 * Encode each segment with the encoder of your choice
-* Correct the timestamps
 
 ```python
-! rm -rf encoded_hls
-! mkdir encoded_hls
+! rm -rf encoded_concat
+! mkdir encoded_concat
 
 import subprocess
 import os
@@ -143,14 +154,13 @@ import sys
 import tqdm
 
 for segfn, pos in tqdm.tqdm(seglist):
-    infn = os.path.join("original_hls", segfn) 
+    infn = os.path.join("original_concat", segfn)
     if not os.path.exists(infn): break
-    outfn = os.path.join("encoded_hls", segfn)
-    nvencfn = os.path.join("encoded_hls", f"nvenc.ts")
+    outfn = os.path.join("encoded_concat", segfn)
+    nvencfn = os.path.join("encoded_concat", f"nvenc.ts")
 
     subprocess.check_call(("nvencc", "-i", infn, "--qvbr", "30", "-o", nvencfn))
-    subprocess.check_call(("ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", nvencfn, "-c:v", "copy", "-copyts", "-output_ts_offset", str(pos), outfn)) # "-fflags", "+genpts"
-    os.remove(nvencfn)
+    os.replace(nvencfn, outfn)
 ```
 
 ```
@@ -160,22 +170,22 @@ for segfn, pos in tqdm.tqdm(seglist):
 * Merge the segments
 
 ```python
-! cp original_hls/index.m3u8 encoded_hls/index.m3u8
-! ffmpeg -hide_banner -loglevel warning -y -f hls -i encoded_hls/index.m3u8 -c copy encoded.mp4
+! cp original_concat/index.ffconcat encoded_concat/index.ffconcat
+! ffmpeg -hide_banner -loglevel warning -y -f concat -safe 0 -i encoded_concat/index.ffconcat -c copy encoded.mp4
 ```
 
 ## Notes
 
-If you don't pay attention to segment timestamps, the merge will not succeed correctly. You can inspect timestamps with `ffprobe`.
+`ffconcat` relies on the durations recorded in the playlist, so the merge should line up automatically. You can inspect timestamps with `ffprobe` if you want to confirm the results.
 
 ```python
-! ffprobe -hide_banner -loglevel warning -i original_hls/00001.ts  -show_frames -select_streams v:0 -print_format json > original_frames.json
-! ffprobe -hide_banner -loglevel warning -i encoded_hls/00001.ts  -show_frames  -select_streams v:0 -print_format json > encoded_frames.json
+! ffprobe -hide_banner -loglevel warning -i original_concat/00001.ts  -show_frames -select_streams v:0 -print_format json > original_frames.json
+! ffprobe -hide_banner -loglevel warning -i encoded_concat/00001.ts  -show_frames  -select_streams v:0 -print_format json > encoded_frames.json
 ```
 
 ```python
-! ffprobe -hide_banner -loglevel warning -i original_hls/00001.ts  -show_packets -select_streams v:0 -print_format json > original_packets.json
-! ffprobe -hide_banner -loglevel warning -i encoded_hls/00001.ts  -show_packets  -select_streams v:0 -print_format json > encoded_packets.json
+! ffprobe -hide_banner -loglevel warning -i original_concat/00001.ts  -show_packets -select_streams v:0 -print_format json > original_packets.json
+! ffprobe -hide_banner -loglevel warning -i encoded_concat/00001.ts  -show_packets  -select_streams v:0 -print_format json > encoded_packets.json
 ```
 
 Check timestamp drift:

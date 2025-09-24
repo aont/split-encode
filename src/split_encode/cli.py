@@ -6,22 +6,20 @@
 
 ステップ1: prep
   - 音声/字幕など非映像ストリームを demux（分割なし・-c copy）
-  - 映像のみ HLS で「約 N 個」に分割（-c copy）
-    - `-hls_flags independent_segments` で各セグメント先頭にキーフレームタグを付与
-      - ただし `-c copy` のままではソース側のキーフレーム位置に依存するため、タグが付いても
-        実体が伴わない場合がある点に注意
-      - セグ単体再生の完全な独立性が必要なら、分割前に `-force_key_frames "expr:gte(t,n_forced*SEG)"`
-        などでキーフレームを強制して再エンコードする
-  - m3u8(#EXTINF) から各セグメントの絶対開始時刻を算出
+  - 映像のみを `-f segment` + `-segment_list_type ffconcat` で「約 N 個」に分割（-c copy）
+    - `-segment_list_type ffconcat` により ffconcat フォーマットのプレイリストを生成
+    - セグ単体再生の完全な独立性が必要なら、分割前に `-force_key_frames "expr:gte(t,n_forced*SEG)"`
+      などでキーフレームを強制して再エンコードする
+  - ffconcat から各セグメントの開始時刻を算出
   - メタ情報を workdir/meta.json に保存
 
 ステップ2: encode
   - セグメントごとに映像のみ再エンコード（P 並列、各プロセス -threads 1）
-  - 出力 TS に -copyts / -output_ts_offset で絶対PTSを付与
-  - レジューム: 完了TSがあればスキップ、中間TSがあれば(2)のみ
+  - ffconcat 連結を前提とするため PTS 補正は不要
+  - レジューム: 完了TSがあればスキップ、中間TSがあれば再エンコードのみ
 
 ステップ3: merge
-  - 入力0: -f hls で encoded_hls/index.m3u8（映像のみ）
+  - 入力0: -f concat で encoded_concat/index.ffconcat（映像のみ）
   - demux 済みの音声/字幕を -itsoffset で同期付けして多重化（-c copy）
   - MP4 非対応ストリームがあれば MKV へ自動切替（出力ファイル名も変更）
 
@@ -31,7 +29,7 @@
 import re
 from collections import defaultdict
 from collections import deque  # 追加
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Sequence
 from tqdm import tqdm          # 追加
 import argparse
 import asyncio
@@ -90,6 +88,16 @@ def limit_thread_env():
     for k in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS","VECLIB_MAXIMUM_THREADS"):
         env[k] = "1"
     return env
+
+def safe_float(value, default=None):
+    """Convert *value* to ``float`` while tolerating ``None``/invalid input."""
+
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 def build_command_from_template(template: str, context: dict) -> List[str]:
     """Expand a template string into argv for a custom encoder command.
@@ -284,113 +292,6 @@ async def probe_streams(ffprobe: str, input_path: Path):
     subs   = [to_track(st) for st in s_streams]
     return video_start, audios, subs
 
-async def hls_segment_video_only(ffmpeg: str, input_path: Path, hls_dir: Path,
-                                 target_seg_time: float, log_write=None):
-    segpat = str(hls_dir / "%05d.ts")
-    m3u8   = str(hls_dir / "index.m3u8")
-    await run_proc_stream([
-        ffmpeg, "-y",
-        "-threads", "1",
-        "-i", str(input_path),
-        "-map", "0:v:0",
-        "-an", "-sn",
-        "-c", "copy",
-        # NOTE: `-hls_flags independent_segments` はセグ先頭にキーフレームタグを付けるが
-        #       `-c copy` のままではソースのキーフレーム配置に依存する。完全な独立性が必要なら
-        #       事前に `-force_key_frames` 等で再エンコードしてキーフレームを揃える。
-        "-f", "hls",
-        "-hls_time", f"{target_seg_time:.6f}",
-        "-hls_list_size", "0",
-        "-hls_flags", "independent_segments",
-        "-hls_segment_filename", segpat,
-        m3u8
-    ], on_stderr_line=log_write)
-
-def parse_m3u8_for_offsets(m3u8_path: Path, *, ffprobe: Optional[str] = None):
-    entries = []
-    cur_dur: Optional[float] = None
-
-    with open(m3u8_path, "rt", encoding="utf-8") as fp:
-        for raw_line in fp:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("#EXTINF:"):
-                val = line.split(":", 1)[1]
-                if val.endswith(","):
-                    val = val[:-1]
-                cur_dur = float(val)
-            elif not line.startswith("#"):
-                if cur_dur is None:
-                    raise RuntimeError("m3u8 に #EXTINF が見当たりません。")
-                entries.append((line, cur_dur))
-                cur_dur = None
-
-    def _from_extinf() -> List[Tuple[str, float]]:
-        segs = []
-        pos = 0.0
-        for uri, dur in entries:
-            segs.append((uri, pos))
-            pos += float(dur or 0.0)
-        return segs
-
-    if not entries:
-        return []
-
-    if ffprobe:
-        try:
-            seg_dir = m3u8_path.parent
-
-            def _probe_first_pts(seg_uri: str) -> float:
-                if "://" in seg_uri:
-                    raise RuntimeError("非ローカルパスはサポートされていません")
-                uri_path = Path(seg_uri)
-                seg_path = uri_path if uri_path.is_absolute() else (seg_dir / uri_path)
-                if not seg_path.exists():
-                    raise FileNotFoundError(f"セグメントが見つかりません: {seg_path}")
-                cmd = [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-read_intervals",
-                    "%+#1",
-                    "-show_packets",
-                    "-show_entries",
-                    "packet=pts_time",
-                    "-of",
-                    "csv=p=0",
-                    str(seg_path),
-                ]
-                proc = subprocess.run(
-                    cmd,
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                for ln in proc.stdout.splitlines():
-                    s = ln.strip()
-                    if not s or s == "N/A":
-                        continue
-                    return float(s)
-                raise RuntimeError("PTS を取得できませんでした")
-
-            pts_entries = [(uri, _probe_first_pts(uri)) for uri, _ in entries]
-            if pts_entries:
-                base = pts_entries[0][1]
-                segs = []
-                for uri, pts in pts_entries:
-                    offset = pts - base
-                    if offset < 0 and abs(offset) < 1e-6:
-                        offset = 0.0
-                    segs.append((uri, offset))
-                return segs
-        except Exception:
-            pass
-
-    return _from_extinf()
 
 # ---------------- ステップ1: 非ビデオ demux + ビデオ分割 ----------------
 
@@ -425,13 +326,13 @@ async def stage1_prep(args):
         raise FileNotFoundError(f"入力が見つかりません: {in_path}")
 
     workdir = Path(args.workdir).resolve()
-    hls_dir      = workdir / "original_hls"
-    enc_dir      = workdir / "encoded_hls"
+    seg_dir      = workdir / "original_concat"
+    enc_dir      = workdir / "encoded_concat"
     enc_tmp_dir  = workdir / "encoded_tmp"
     demux_dir    = workdir / "demux"
     aud_dir      = demux_dir / "audio"
     sub_dir      = demux_dir / "subs"
-    ensure_dirs(workdir, hls_dir, enc_dir, enc_tmp_dir, aud_dir, sub_dir)
+    ensure_dirs(workdir, seg_dir, enc_dir, enc_tmp_dir, aud_dir, sub_dir)
 
     print("== [prep] 入力ストリーム解析 ...")
     video_start, a_raw, s_raw = await probe_streams(ffprobe, in_path)
@@ -458,29 +359,29 @@ async def stage1_prep(args):
             pbar.update(1)
         pbar.close()
 
-    # HLS 分割（映像のみ）
-    print("== [prep] 映像のみ HLS で分割（copy） ...")
-    m3u8 = hls_dir / "index.m3u8"
+    # ffconcat 分割（映像のみ）
+    print("== [prep] 映像のみを ffconcat セグメントに分割（copy） ...")
+    concat_index = seg_dir / "index.ffconcat"
     duration = await probe_duration(ffprobe, in_path)
     seg_time = float(args.segment_time) if (args.segment_time and args.segment_time>0) else max(0.5, duration / max(1, args.num_segments))
-    if args.resegment and m3u8.exists():
-        shutil.rmtree(hls_dir, ignore_errors=True)
-        hls_dir.mkdir(parents=True, exist_ok=True)
+    if args.resegment and concat_index.exists():
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        seg_dir.mkdir(parents=True, exist_ok=True)
 
-    split_bar = tqdm(total=1, unit="task", desc="HLS split (video)", dynamic_ncols=True)
+    split_bar = tqdm(total=1, unit="task", desc="Segment split (video)", dynamic_ncols=True)
     split_sink = make_ffmpeg_log_sink(split_bar.write)
-    if not m3u8.exists():
-        await hls_segment_video_only(ffmpeg, in_path, hls_dir, seg_time, log_write=split_sink)
+    if not concat_index.exists():
+        await segment_video_ffconcat(ffmpeg, in_path, seg_dir, seg_time, log_write=split_sink)
         split_bar.update(1)
     else:
         split_bar.write("   既存の分割を再利用します。")
         split_bar.update(1)
     split_bar.close()
 
-    segs = parse_m3u8_for_offsets(m3u8, ffprobe=ffprobe)
+    segs = normalize_segments(parse_ffconcat_for_offsets(concat_index, ffprobe=ffprobe))
 
-    if not (enc_dir / "index.m3u8").exists():
-        shutil.copy2(m3u8, enc_dir / "index.m3u8")
+    if not (enc_dir / "index.ffconcat").exists():
+        shutil.copy2(concat_index, enc_dir / "index.ffconcat")
 
     meta = {
         "input": str(in_path),
@@ -618,25 +519,17 @@ async def encode_segment_resumable_async(
             raise FileNotFoundError(f"カスタムエンコーダーが出力を生成しませんでした: {tmp_ts}")
         # _log(f"[enc ] {tmp_ts.name}")
 
-    # (2) PTS 補正（copy）
-    cmd2 = [
-        ffmpeg, "-y", "-threads", "1",
-        "-copyts",
-        "-output_ts_offset", f"{offset_sec:.6f}",
-        "-i", str(tmp_ts),
-        "-map", "0:v:0",
-        "-an", "-sn",
-        "-c", "copy",
-        "-f", "mpegts",
-        str(out_part),
-    ]
-    await run_proc_stream(cmd2, env=env, on_stderr_line=log_write)
+    if not is_nonempty(tmp_ts):
+        raise FileNotFoundError(f"再エンコード結果が見つかりません: {tmp_ts}")
+
+    if keep_tmp_final:
+        shutil.copy2(tmp_ts, out_part)
+    else:
+        os.replace(tmp_ts, out_part)
+
     os.replace(out_part, out_ts)
     # _log(f"[done] {out_ts.name}")
 
-    if not keep_tmp_final:
-        try: tmp_ts.unlink()
-        except: pass
     return "done"
 
 async def stage2_encode(args):
@@ -647,16 +540,16 @@ async def stage2_encode(args):
     ffmpeg  = which_or_die(meta.get("ffmpeg")  or args.ffmpeg)
     ffprobe = which_or_die(meta.get("ffprobe") or args.ffprobe)
 
-    hls_dir = workdir / "original_hls"
-    enc_dir = workdir / "encoded_hls"
+    seg_dir = workdir / "original_concat"
+    enc_dir = workdir / "encoded_concat"
     tmp_dir = workdir / "encoded_tmp"
     ensure_dirs(enc_dir, tmp_dir)
 
-    # m3u8 → segs 再取得（meta が古い場合に備えて）
-    m3u8 = hls_dir / "index.m3u8"
-    if not m3u8.exists():
-        raise FileNotFoundError(f"HLS 分割が見つかりません: {m3u8}\n先に `prep` を実行してください。")
-    segs = parse_m3u8_for_offsets(m3u8, ffprobe=ffprobe)
+    # ffconcat → segs 再取得（meta が古い場合に備えて）
+    concat_index = seg_dir / "index.ffconcat"
+    if not concat_index.exists():
+        raise FileNotFoundError(f"ffconcat プレイリストが見つかりません: {concat_index}\n先に `prep` を実行してください。")
+    segs = normalize_segments(parse_ffconcat_for_offsets(concat_index, ffprobe=ffprobe))
 
     encoder_meta = meta.setdefault("encoder", {})
     encoder_meta["vcodec"] = args.vcodec
@@ -667,15 +560,19 @@ async def stage2_encode(args):
         encoder_meta.pop("command", None)
     save_meta(workdir, meta)
 
-    # encoded 側 index m3u8 を用意
-    if not (enc_dir / "index.m3u8").exists():
-        shutil.copy2(m3u8, enc_dir / "index.m3u8")
+    # encoded 側 ffconcat を用意
+    enc_index = enc_dir / "index.ffconcat"
+    if not enc_index.exists():
+        shutil.copy2(concat_index, enc_index)
 
     # 既にできているセグメント数（resume をバーに反映）
-    indexed_segs = list(enumerate(segs))
-    total = len(indexed_segs)
-    already = sum(1 for _, (fn, _) in indexed_segs if is_nonempty(enc_dir / fn))
-    todo = [(idx, fn, pos) for idx, (fn, pos) in indexed_segs if not is_nonempty(enc_dir / fn)]
+    total = len(segs)
+    already = sum(1 for seg in segs if is_nonempty(enc_dir / seg["file"]))
+    todo = [
+        (idx, seg["file"], seg.get("start", 0.0))
+        for idx, seg in enumerate(segs)
+        if not is_nonempty(enc_dir / seg["file"])
+    ]
 
     # SIGINT/SIGTERM: 新規投入停止
     stop_event = asyncio.Event()
@@ -697,7 +594,7 @@ async def stage2_encode(args):
     fflog_sink = make_ffmpeg_log_sink(pbar.write)  # 1回だけ表示
 
     async def worker(seg_index: int, segfn: str, pos: float):
-        in_ts  = hls_dir / segfn
+        in_ts  = seg_dir / segfn
         out_ts = enc_dir / segfn
         tmp_ts = tmp_dir / (Path(segfn).stem + ".tmp.ts")
         if not in_ts.exists():
@@ -758,16 +655,16 @@ async def stage3_merge(args):
     ffmpeg  = which_or_die(meta.get("ffmpeg")  or args.ffmpeg)
     ffprobe = which_or_die(meta.get("ffprobe") or args.ffprobe)
 
-    enc_dir = workdir / "encoded_hls"
-    m3u8 = enc_dir / "index.m3u8"
-    if not m3u8.exists():
-        raise FileNotFoundError(f"エンコード済み HLS が見つかりません: {m3u8}\n`encode` を先に実行してください。")
+    enc_dir = workdir / "encoded_concat"
+    concat_index = enc_dir / "index.ffconcat"
+    if not concat_index.exists():
+        raise FileNotFoundError(f"エンコード済み ffconcat プレイリストが見つかりません: {concat_index}\n`encode` を先に実行してください。")
 
-    segs = meta.get("segments") or []
+    segs = normalize_segments(meta.get("segments") or [])
     if not segs:
-        segs = parse_m3u8_for_offsets(workdir / "original_hls" / "index.m3u8", ffprobe=ffprobe)
+        segs = normalize_segments(parse_ffconcat_for_offsets(workdir / "original_concat" / "index.ffconcat", ffprobe=ffprobe))
     need = len(segs)
-    have = sum(1 for fn,_ in segs if is_nonempty(enc_dir / fn))
+    have = sum(1 for seg in segs if is_nonempty(enc_dir / seg["file"]))
     if have < need and not args.merge_incomplete:
         raise RuntimeError(f"まだ {need-have}/{need} セグメントが未完了です。統合を保留します。")
 
@@ -789,8 +686,8 @@ async def stage3_merge(args):
             print(f"info: 出力ファイル名を {out_path.name} → {new_out.name} に変更します。", file=sys.stderr)
             out_path = new_out
 
-    index = str(m3u8)
-    cmd = [ffmpeg, "-y", "-threads", "1", "-f", "hls", "-i", index]
+    index = str(concat_index)
+    cmd = [ffmpeg, "-y", "-threads", "1", "-f", "concat", "-safe", "0", "-i", index]
 
     audios = meta.get("audios", [])
     subs   = meta.get("subs", [])
@@ -897,7 +794,7 @@ def build_parser():
     sp.add_argument("--segment-time", type=float, default=None, help="セグメント長（秒）。未指定は duration/N")
     sp.add_argument("--resume", action="store_true", default=True, help=argparse.SUPPRESS)  # 既定ON
     sp.add_argument("--no-resume", dest="resume", action="store_false", help="既存 demux/分割を無視して作り直し")
-    sp.add_argument("--resegment", action="store_true", help="HLS 分割を作り直す")
+    sp.add_argument("--resegment", action="store_true", help="ffconcat セグメントを作り直す")
     sp.set_defaults(func=stage1_prep)
 
     # encode
@@ -917,7 +814,7 @@ def build_parser():
     se.set_defaults(func=stage2_encode)
 
     # merge
-    sm = sub.add_parser("merge", help="統合（HLS映像 + demux音声/字幕）")
+    sm = sub.add_parser("merge", help="統合（ffconcat映像 + demux音声/字幕）")
     sm.add_argument("-w","--workdir", required=True, help="作業ディレクトリ（prep/encode 済み想定）")
     sm.add_argument("-o","--output", required=True, help="出力ファイル（推奨: .mkv）")
     sm.add_argument("--container", choices=["mp4","mkv","ts"], default=None, help="希望コンテナ（未指定は拡張子から）")
@@ -959,3 +856,170 @@ def main():
 
 if __name__ == "__main__":
     main()
+async def segment_video_ffconcat(ffmpeg: str, input_path: Path, seg_dir: Path,
+                                 target_seg_time: float, log_write=None):
+    segpat = str(seg_dir / "%05d.ts")
+    ffconcat = str(seg_dir / "index.ffconcat")
+    await run_proc_stream([
+        ffmpeg, "-y",
+        "-threads", "1",
+        "-i", str(input_path),
+        "-map", "0:v:0",
+        "-an", "-sn",
+        "-c", "copy",
+        "-f", "segment",
+        "-segment_time", f"{target_seg_time:.6f}",
+        "-segment_list_type", "ffconcat",
+        "-segment_list", ffconcat,
+        "-segment_format", "mpegts",
+        "-reset_timestamps", "1",
+        segpat,
+    ], on_stderr_line=log_write)
+
+def parse_ffconcat_for_offsets(ffconcat_path: Path, *, ffprobe: Optional[str] = None):
+    entries = []
+    cur: Optional[dict] = None
+
+    with open(ffconcat_path, "rt", encoding="utf-8") as fp:
+        for raw_line in fp:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            key, _, rest = line.partition(" ")
+            key = key.strip().lower()
+            rest = rest.strip()
+            if key == "ffconcat":
+                continue
+            if key == "file":
+                values = shlex_split(rest) if rest else []
+                if not values:
+                    raise RuntimeError("ffconcat の file 行を解釈できませんでした。")
+                cur = {"file": values[0]}
+                entries.append(cur)
+            elif key in {"duration", "inpoint", "outpoint"}:
+                if cur is None:
+                    raise RuntimeError(f"{key} 行の位置が不正です。")
+                values = shlex_split(rest) if rest else []
+                if not values:
+                    continue
+                cur[key] = safe_float(values[0])
+            else:
+                continue
+
+    if not entries:
+        return []
+
+    has_duration = any("duration" in e for e in entries)
+    has_inout = any("inpoint" in e or "outpoint" in e for e in entries)
+    segs: List[dict] = []
+
+    if has_duration or has_inout:
+        pos = 0.0
+        for entry in entries:
+            dur = None
+            if entry.get("duration") is not None:
+                dur = safe_float(entry.get("duration"), 0.0) or 0.0
+            elif entry.get("outpoint") is not None:
+                inpoint = safe_float(entry.get("inpoint"), 0.0) or 0.0
+                dur = safe_float(entry.get("outpoint"), 0.0) or 0.0
+                dur = max(0.0, dur - inpoint)
+            segs.append({
+                "file": entry["file"],
+                "start": pos,
+                "duration": dur,
+            })
+            if dur is not None:
+                pos += dur
+        return segs
+
+    if ffprobe:
+        try:
+            seg_dir = ffconcat_path.parent
+
+            def _probe_first_pts(seg_uri: str) -> float:
+                if "://" in seg_uri:
+                    raise RuntimeError("非ローカルパスはサポートされていません")
+                uri_path = Path(seg_uri)
+                seg_path = uri_path if uri_path.is_absolute() else (seg_dir / uri_path)
+                if not seg_path.exists():
+                    raise FileNotFoundError(f"セグメントが見つかりません: {seg_path}")
+                cmd = [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-read_intervals",
+                    "%+#1",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                    str(seg_path),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for ln in proc.stdout.splitlines():
+                    s = ln.strip()
+                    if not s or s == "N/A":
+                        continue
+                    return float(s)
+                raise RuntimeError("PTS を取得できませんでした")
+
+            pts_entries = [(entry["file"], _probe_first_pts(entry["file"])) for entry in entries]
+            if pts_entries:
+                base = pts_entries[0][1]
+                for entry, (_, pts) in zip(entries, pts_entries):
+                    offset = pts - base
+                    if offset < 0 and abs(offset) < 1e-6:
+                        offset = 0.0
+                    segs.append({
+                        "file": entry["file"],
+                        "start": offset,
+                        "duration": entry.get("duration"),
+                    })
+                return segs
+        except Exception:
+            pass
+
+    pos = 0.0
+    for entry in entries:
+        dur = safe_float(entry.get("duration"), None)
+        segs.append({
+            "file": entry["file"],
+            "start": pos,
+            "duration": dur,
+        })
+        if dur is not None:
+            pos += dur
+    return segs
+
+def normalize_segments(segs: Iterable[Sequence]) -> List[dict]:
+    """Normalize various segment entry formats into dicts."""
+
+    normalized: List[dict] = []
+    for entry in segs or []:
+        if isinstance(entry, dict):
+            file_name = entry.get("file") or entry.get("uri") or ""
+            start = safe_float(entry.get("start"), 0.0) or 0.0
+            duration = safe_float(entry.get("duration"), None)
+        elif isinstance(entry, (list, tuple)):
+            file_name = entry[0] if entry else ""
+            start = safe_float(entry[1] if len(entry) > 1 else 0.0, 0.0) or 0.0
+            duration = safe_float(entry[2] if len(entry) > 2 else None, None)
+        else:
+            file_name = str(entry)
+            start = 0.0
+            duration = None
+        normalized.append({
+            "file": file_name,
+            "start": start,
+            "duration": duration,
+        })
+    return normalized

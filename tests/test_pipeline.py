@@ -99,10 +99,16 @@ def test_generator_and_split_encode(tmp_path, use_custom_encoder, installed_cli)
     assert meta_path.exists()
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert meta.get("segments"), "segments should not be empty"
+    segments = meta.get("segments")
+    assert segments, "segments should not be empty"
 
-    first_segment = Path(meta["segments"][0][0])
-    encoded_segment = workdir / "encoded_hls" / first_segment
+    first_entry = segments[0]
+    if isinstance(first_entry, dict):
+        first_segment_name = first_entry.get("file")
+    else:
+        first_segment_name = first_entry[0]
+    first_segment = Path(first_segment_name)
+    encoded_segment = workdir / "encoded_concat" / first_segment
     assert encoded_segment.exists() and encoded_segment.stat().st_size > 0
 
     encoder_meta = meta.get("encoder", {})

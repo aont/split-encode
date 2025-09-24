@@ -2,24 +2,24 @@
 
 ## Overview
 This repository contains a proof-of-concept pipeline for splitting a video into
-HTTP Live Streaming (HLS) segments, re-encoding each segment individually, and
-then stitching the results back together without breaking presentation
+`ffconcat`-friendly MPEG-TS segments, re-encoding each segment individually,
+and then stitching the results back together while preserving presentation
 timestamps. The accompanying `main.py` script orchestrates a three-stage flow
-that keeps non-video streams intact, handles timestamp offsets automatically,
-and can resume interrupted work.
+that keeps non-video streams intact, tracks basic metadata, and can resume
+interrupted work.
 
-Why HLS? Earlier experiments with `ffconcat` revealed small but noticeable
-presentation timestamp drift after re-encoding variable frame rate (VFR)
-sources. By relying on HLS playlists (`.m3u8`) instead, each segment retains its
-original absolute timestamps, enabling accurate reconstruction.
+Why `ffconcat`? The format lets `ffmpeg` concatenate segments while respecting
+their declared durations, so the video timeline naturally stays continuous.
+This removes the need for explicit `-copyts`/`-output_ts_offset` corrections
+that were required in the earlier HLS-based prototype.
 
 ## Features
 - **Three-stage workflow** (`prep`, `encode`, `merge`) that can be run
   individually or via a single `all` command.
 - **Audio/subtitle preservation** by demuxing non-video streams once and copying
   them back into the final container.
-- **Timestamp correction** using metadata derived from the HLS playlist, so
-  re-encoded segments keep their original positions in the timeline.
+- **Timestamp stability** without a second correction pass thanks to the
+  `ffconcat` playlist describing segment durations.
 - **Parallel processing** of video segments with per-process `ffmpeg -threads 1`
   and environment safeguards for thread-limited libraries.
 - **Resume support** that skips already completed steps and makes retries safe.
@@ -66,9 +66,10 @@ This installs the `split-encode` command along with the optional
 ### 1. Preparation (`prep`)
 - Demuxes every non-video stream (audio, subtitles, etc.) into
   `work/demux/audio/` and `work/demux/subs/` using `-c copy`.
-- Splits the input video into approximately *N* HLS segments (default `N=100`).
-  You can specify `--segment-time` instead of `--num-segments` to control the
-  segment length directly.
+- Splits the input video into approximately *N* segments with
+  `-f segment -segment_list_type ffconcat` (default `N=100`). You can specify
+  `--segment-time` instead of `--num-segments` to control the segment length
+  directly.
 - Records segment offsets, stream metadata, and tool paths in `work/meta.json`.
 
 Example:
@@ -80,16 +81,17 @@ split-encode prep \
 ```
 
 ### 2. Encoding (`encode`)
-- Re-encodes each `.ts` segment under `work/original_hls/` into
+- Re-encodes each `.ts` segment under `work/original_concat/` into
   `work/encoded_tmp/` using your chosen codec and options (`--vcodec`,
   `--vopts`).
 - If you prefer an external encoder such as [QSVEnc](https://github.com/rigaya/QSVEnc),
   supply `--encoder-cmd` with a template command. Placeholders like `{input}` /
   `{output}` (and their shell-escaped variants `{input_quoted}` etc.) expand to
   the current segment paths. The command must write an MPEG-TS file to the
-  provided output path so that timestamp correction can run afterwards.
-- Applies `-copyts`/`-output_ts_offset` to preserve absolute timestamps and
-  writes finished segments to `work/encoded_hls/`.
+  provided output path so that the resulting file can be copied into the
+  concatenation directory.
+- Writes finished segments to `work/encoded_concat/` and, because `ffconcat`
+  handles durations, does not need a second timestamp-adjustment pass.
 - Runs multiple segments in parallel (`--parallel`, default ~half the CPU core
   count) while forcing single-threaded `ffmpeg` processes to avoid
   oversubscription.
@@ -104,8 +106,8 @@ split-encode encode \
 ```
 
 ### 3. Merging (`merge`)
-- Reads `work/encoded_hls/index.m3u8` and remuxes the video with the demuxed
-  audio/subtitle tracks.
+- Reads `work/encoded_concat/index.ffconcat` and remuxes the video with the
+  demuxed audio/subtitle tracks.
 - Applies stored time offsets so everything lines up on the original timeline.
 - Emits `.part` files during processing and atomically renames them once
   successful to protect against partial outputs.
@@ -122,7 +124,7 @@ split-encode merge \
 
 ## Resuming and re-running work
 - Most commands enable resume mode by default (`--resume`/`--no-resume`).
-- `prep` reuses existing demuxed tracks and HLS segments unless you pass
+- `prep` reuses existing demuxed tracks and ffconcat segments unless you pass
   `--no-resume` or `--resegment`.
 - `encode` skips segments that already have finished outputs and reuses
   temporary files unless `--no-resume` is supplied.
@@ -136,15 +138,15 @@ work/
 ├── demux/
 │   ├── audio/
 │   └── subs/
-├── encoded_hls/
-│   └── index.m3u8
+├── encoded_concat/
+│   └── index.ffconcat
 ├── encoded_tmp/
 ├── meta.json
-└── original_hls/
-    └── index.m3u8
+└── original_concat/
+    └── index.ffconcat
 ```
-Subsequent stages populate `encoded_tmp/` and `encoded_hls/` with `.ts` segment
-files.
+Subsequent stages populate `encoded_tmp/` and `encoded_concat/` with `.ts`
+segment files.
 
 ## Tips
 - Use `--segment-time` together with forced keyframes when necessary to guarantee
