@@ -28,6 +28,7 @@ Source = "https://github.com/aont/split-encode"
 [project.scripts]
 "split-encode" = "split_encode.cli:main"
 "split-encode-generator" = "split_encode.generator:main"
+"split-encode-compare" = "split_encode.compare:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

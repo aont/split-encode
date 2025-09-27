@@ -35,6 +35,7 @@ def installed_cli(tmp_path_factory):
         "python": _venv_executable(venv_dir, "python"),
         "split_encode": _venv_executable(venv_dir, "split-encode"),
         "split_encode_generator": _venv_executable(venv_dir, "split-encode-generator"),
+        "split_encode_compare": _venv_executable(venv_dir, "split-encode-compare"),
         "env": base_env,
     }
 
@@ -112,3 +113,18 @@ def test_generator_and_split_encode(tmp_path, use_custom_encoder, installed_cli)
         assert encoder_meta.get("command") == encoder_cmd
     else:
         assert "command" not in encoder_meta
+
+    diff_csv = tmp_path / "frame_deltas.csv"
+    compare_cmd = [
+        installed_cli["split_encode_compare"],
+        "--csv",
+        str(diff_csv),
+        "--tolerance",
+        "0.001",
+        "--fail-on-mismatch",
+        str(source),
+        str(output),
+    ]
+
+    _run(compare_cmd, cwd=tmp_path, env=installed_cli["env"])
+    assert diff_csv.exists() and diff_csv.stat().st_size > 0
